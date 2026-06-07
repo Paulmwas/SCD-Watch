@@ -1,18 +1,29 @@
 #pragma once
 
+#include <Arduino.h>
 #include "sensors.h"
+#include "alerts.h"
 
-// ─── Call once in setup() ────────────────────────────────────
+// ─── Public API ──────────────────────────────────────────────
+
+// Initialise NimBLE NUS server and start advertising.
 void bleInit();
 
-// ─── Send sensor data as JSON over NUS TX characteristic ─────
-void bleSend(const SensorData &d);
+// Returns true when a phone is connected.
+bool bleIsConnected();
 
-// ─── Send a one-off alert message ────────────────────────────
-void bleNotifyAlert(const SensorData &d);
+// Returns true exactly once per new connection — consumed on read.
+// Use to send an immediate status push when the app connects (EVSE protocol).
+bool bleJustConnected();
 
-// ─── Returns true when a phone is connected ──────────────────
-bool bleConnected();
+// Transmit a JSON string over the NUS TX characteristic.
+// Automatically chunks into BLE_CHUNK_SIZE packets with BLE_CHUNK_DELAY_MS yields.
+void bleSendPayload(const String& json);
 
-// ─── Call in loop() — processes any incoming phone commands ──
-void bleLoop();
+// Process any pending RX commands from the phone.
+// Call each main loop iteration (non-blocking).
+void bleProcessCommands();
+
+// True if the mobile app has requested an alert reset this cycle.
+// Clears the flag after reading — consume once.
+bool bleTakeAlertResetRequest();

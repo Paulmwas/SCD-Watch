@@ -1,0 +1,12 @@
+{
+	"folders": [
+		{
+			"path": "../../BLE"
+		},
+		{
+			"name": "Firmware-Code",
+			"path": "."
+		}
+	],
+	"settings": {}
+}

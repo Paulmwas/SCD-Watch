@@ -1,16 +1,21 @@
 #pragma once
 
+#include <Arduino.h>
+#include "config.h"
 #include "sensors.h"
+#include "alerts.h"
 
-// ─── Call once in setup() after OLED Wire.begin ──────────────
-bool displayInit();
+// ─── Public API ──────────────────────────────────────────────
 
-// ─── Call in setup() after sensorsInit() ─────────────────────
-void displayShowBootScreen();
-void displayShowStatus();
+// Call once in setup() before any other display function.
+void displayInit();
 
-// ─── Call in loop() every tick ───────────────────────────────
-void displayUpdate(const SensorData &d, unsigned long nowMs);
+// Boot progress screen — shown during initialisation sequence.
+void displayShowBoot(const char* statusLine);
 
-// ─── Alert banner (called from main when alert fires) ────────
-void displayShowAlert(const char *msg);
+// Switch to the normal monitoring screen (call after boot).
+void displayShowNormal();
+
+// Main update — call at DISPLAY_UPDATE_MS cadence.
+// Selects Normal / Warning / Critical screen based on alert.level.
+void displayUpdate(const SensorReading& r, const AlertState& a, bool bleConnected);

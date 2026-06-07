@@ -1,164 +1,341 @@
 #include "display.h"
 #include "config.h"
-#include "sensors.h"   // for oledOk, max30Ok, etc.
 
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 
-static Adafruit_SSD1306 oled(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+// ─── Display instance ─────────────────────────────────────────
+static Adafruit_SSD1306 oled(OLED_WIDTH, OLED_HEIGHT, &Wire, OLED_RST);
 
-// ─── Page enum ───────────────────────────────────────────────
-enum DisplayPage { PAGE_VITALS, PAGE_TEMP, PAGE_MOTION, PAGE_STATUS, PAGE_COUNT };
-static DisplayPage currentPage  = PAGE_VITALS;
-static unsigned long lastSwitch = 0;
+// ─────────────────────────────────────────────────────────────
+//  Text helpers
+// ─────────────────────────────────────────────────────────────
 
-// ─── Internal helpers ────────────────────────────────────────
-static void cls() {
-  oled.clearDisplay();
-  oled.setTextColor(SSD1306_WHITE);
-  oled.setTextSize(1);
+// Horizontally centred text at the given y, size sz.
+static void centerText(const char* str, int y, uint8_t sz = 1) {
+    int16_t x1, y1;
+    uint16_t w, h;
+    oled.setTextSize(sz);
+    oled.getTextBounds(str, 0, y, &x1, &y1, &w, &h);
+    oled.setCursor((OLED_WIDTH - (int16_t)w) / 2, y);
+    oled.print(str);
 }
 
-static void header(const char *title) {
-  oled.setCursor(0, 0);
-  oled.println(title);
-  oled.drawLine(0, 9, SCREEN_WIDTH, 9, SSD1306_WHITE);
-  oled.setCursor(0, 13);
+// Left-anchored text at (x, y).
+static void atText(const char* str, int x, int y, uint8_t sz = 1) {
+    oled.setTextSize(sz);
+    oled.setCursor(x, y);
+    oled.print(str);
 }
 
-static void flush() {
-  oled.display();
+// Inverted (black-on-white) header bar, full width, 11 px tall.
+static void drawHeader(const char* title) {
+    oled.fillRect(0, 0, OLED_WIDTH, 11, SSD1306_WHITE);
+    oled.setTextColor(SSD1306_BLACK);
+    centerText(title, 2, 1);
+    oled.setTextColor(SSD1306_WHITE);
 }
 
 // ─────────────────────────────────────────────────────────────
 //  PUBLIC: displayInit
+//  Initialises Wire (shared with sensors) and the OLED.
+//  Called first in setup() — sensors init after this.
 // ─────────────────────────────────────────────────────────────
-bool displayInit() {
-  Serial.print("[SSD1306] Init... ");
-  if (!oled.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
-    Serial.println("FAILED");
-    oledOk = false;
-    return false;
-  }
-  oled.clearDisplay();
-  oled.display();
-  oledOk = true;
-  Serial.println("OK");
-  return true;
+void displayInit() {
+    Wire.begin(SDA_PIN, SCL_PIN);
+    Wire.setClock(I2C_FREQ);
+
+    if (!oled.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
+        LOGF("[DISPLAY] SSD1306 FAILED at 0x%02X — check wiring & address\n", OLED_ADDR);
+        return;
+    }
+    oled.clearDisplay();
+    oled.setTextColor(SSD1306_WHITE);
+    oled.display();
+    LOGF("[DISPLAY] SSD1306 128x64 OK at 0x%02X\n", OLED_ADDR);
 }
 
 // ─────────────────────────────────────────────────────────────
-//  PUBLIC: displayShowBootScreen
+//  PUBLIC: displayShowBoot
+//  Top half: greeting.  Bottom half: status + animated dots.
 // ─────────────────────────────────────────────────────────────
-void displayShowBootScreen() {
-  if (!oledOk) return;
-  cls();
-  oled.setCursor(10, 8);  oled.println("  SCD Watch v1.0");
-  oled.setCursor(20, 24); oled.println("Initializing...");
-  oled.setCursor(5,  44); oled.println("Checking sensors...");
-  flush();
-  delay(1500);
+void displayShowBoot(const char* statusLine) {
+    oled.clearDisplay();
+    oled.setTextColor(SSD1306_WHITE);
+
+    // ── TOP HALF — greeting ────────────────────────────────────
+    centerText("Hello!", 1, 2);      // size 2 = 16 px tall
+    centerText("SCD Watch", 20, 1);
+
+    // Divider at midpoint
+    oled.drawFastHLine(0, 30, OLED_WIDTH, SSD1306_WHITE);
+
+    // ── BOTTOM HALF — current operation ───────────────────────
+    centerText(statusLine, 34, 1);
+
+    // Animated loading dots
+    static uint8_t dotState = 0;
+    dotState = (dotState + 1) & 0x03;
+    for (int i = 0; i < 4; i++) {
+        int dx = 52 + i * 8;
+        if (i <= dotState)
+            oled.fillCircle(dx, 56, 2, SSD1306_WHITE);
+        else
+            oled.drawCircle(dx, 56, 2, SSD1306_WHITE);
+    }
+
+    oled.display();
 }
 
 // ─────────────────────────────────────────────────────────────
-//  PUBLIC: displayShowStatus
+//  PUBLIC: displayShowNormal
+//  Brief "Ready" splash between boot and first displayUpdate.
 // ─────────────────────────────────────────────────────────────
-void displayShowStatus() {
-  if (!oledOk) return;
-  cls();
-  header("Sensor Status");
-  oled.printf("OLED    : %s\n", oledOk  ? "OK" : "FAIL");
-  oled.printf("MAX30102: %s\n", max30Ok ? "OK" : "FAIL");
-  oled.printf("MPU9250 : %s\n", mpuOk   ? "OK" : "FAIL");
-  oled.printf("MLX90614: %s\n", mlxOk   ? "OK" : "FAIL");
-  oled.print("BLE     : OK");
-  flush();
+void displayShowNormal() {
+    oled.clearDisplay();
+    oled.setTextColor(SSD1306_WHITE);
+    centerText("Ready", 24, 2);
+    oled.display();
 }
 
 // ─────────────────────────────────────────────────────────────
-//  PAGE: Vitals (HR + SpO2)
+//  PAGE 0 — Pulse & Oxygen
+//  Left: HR  |  Right: SpO2
+//  When no finger detected: shows "--" values + small hint at
+//  the bottom so the carousel keeps moving normally.
+//  Alert values shown inverted (white bg, black text).
 // ─────────────────────────────────────────────────────────────
-static void showVitalsPage(const SensorData &d) {
-  cls();
-  header("Vitals");
-  if (max30Ok) {
-    if (d.hrValid)   oled.printf("HR:   %d bpm\n",  (int)d.heartRate);
-    else             oled.println("HR:   --- bpm");
-    if (d.spO2Valid) oled.printf("SpO2: %d %%\n",   (int)d.spO2);
-    else             oled.println("SpO2: --- %");
-  } else {
-    oled.println("MAX30102: N/A");
-  }
-  flush();
+static void drawPulseOxygen(const SensorReading& r, const AlertState& a) {
+    oled.clearDisplay();
+    oled.setTextColor(SSD1306_WHITE);
+    drawHeader("Pulse & Oxygen");
+
+    // Vertical centre divider
+    oled.drawFastVLine(63, 12, 40, SSD1306_WHITE);
+
+    // ── Left: Heart Rate ──────────────────────────────────────
+    atText("HR", 4, 13, 1);
+
+    char hrText[8];
+    snprintf(hrText, sizeof(hrText), r.hr > 0 ? "%d" : "--", r.hr);
+    bool hrAlert = (r.hr > 0) && (r.hr > ALERT_HR_HIGH || r.hr < ALERT_HR_LOW);
+
+    if (hrAlert) {
+        oled.fillRect(0, 22, 62, 18, SSD1306_WHITE);
+        oled.setTextColor(SSD1306_BLACK);
+        atText(hrText, 3, 24, 2);
+        oled.setTextColor(SSD1306_WHITE);
+    } else {
+        atText(hrText, 3, 24, 2);
+    }
+    atText("bpm", 4, 44, 1);
+
+    // ── Right: SpO2 ───────────────────────────────────────────
+    atText("SpO2", 67, 13, 1);
+
+    char spo2Text[8];
+    if (r.spo2 >= 0.0f)
+        snprintf(spo2Text, sizeof(spo2Text), "%.0f", r.spo2);
+    else
+        snprintf(spo2Text, sizeof(spo2Text), "--");
+    bool spo2Alert = (r.spo2 >= 0.0f && r.spo2 < ALERT_SPO2_WARNING);
+
+    if (spo2Alert) {
+        oled.fillRect(64, 22, 64, 18, SSD1306_WHITE);
+        oled.setTextColor(SSD1306_BLACK);
+        atText(spo2Text, 67, 24, 2);
+        oled.setTextColor(SSD1306_WHITE);
+    } else {
+        atText(spo2Text, 67, 24, 2);
+    }
+    atText("%", 110, 44, 1);
+
+    // Small footer: prompt when no finger, steady confirmation when reading
+    oled.drawFastHLine(0, 52, OLED_WIDTH, SSD1306_WHITE);
+    if (max30Ok && !r.fingerPresent) {
+        centerText("Place finger on sensor", 55, 1);
+    } else {
+        centerText("Keep still while reading", 55, 1);
+    }
 }
 
 // ─────────────────────────────────────────────────────────────
-//  PAGE: Temperature
+//  PAGE 1 — Body Temperature
+//  Header + centred value only. Nothing else.
+//  Alert value shown inverted.
 // ─────────────────────────────────────────────────────────────
-static void showTempPage(const SensorData &d) {
-  cls();
-  header("Temperature");
-  if (mlxOk) {
-    oled.printf("Body: %.1f C\n", d.bodyTemp);
-    oled.printf("Amb:  %.1f C\n", d.ambientTemp);
-    if      (d.bodyTemp >= THRESH_TEMP_HIGH) oled.println("! HIGH TEMP");
-    else if (d.bodyTemp >  0 && d.bodyTemp <= THRESH_TEMP_LOW) oled.println("! LOW TEMP");
-    else                                      oled.println("Status: Normal");
-  } else {
-    oled.println("MLX90614: N/A");
-  }
-  flush();
+static void drawBodyTemp(const SensorReading& r, const AlertState& a) {
+    oled.clearDisplay();
+    oled.setTextColor(SSD1306_WHITE);
+    drawHeader("Body Temperature");
+
+    char tempText[12];
+    if (r.tempValid && r.temp > 0.0f) {
+        snprintf(tempText, sizeof(tempText), "%.1f C", r.temp);
+        bool tempAlert = a.tempFever || a.tempLow;
+
+        if (tempAlert) {
+            int16_t x1, y1; uint16_t w, h;
+            oled.setTextSize(2);
+            oled.getTextBounds(tempText, 0, 26, &x1, &y1, &w, &h);
+            int bx = (OLED_WIDTH - (int16_t)w) / 2 - 2;
+            oled.fillRect(bx, 22, (int16_t)w + 4, 20, SSD1306_WHITE);
+            oled.setTextColor(SSD1306_BLACK);
+            centerText(tempText, 26, 2);
+            oled.setTextColor(SSD1306_WHITE);
+        } else {
+            centerText(tempText, 26, 2);
+        }
+    } else {
+        centerText("--.- C", 26, 2);
+    }
 }
 
 // ─────────────────────────────────────────────────────────────
-//  PAGE: Motion / IMU
+//  PAGE 2 — Status (MPU-based, plain language)
 // ─────────────────────────────────────────────────────────────
-static void showMotionPage(const SensorData &d) {
-  cls();
-  header("Motion");
-  if (mpuOk) {
-    oled.printf("aX: %.2f g\n", d.accelX);
-    oled.printf("aY: %.2f g\n", d.accelY);
-    oled.printf("aZ: %.2f g\n", d.accelZ);
-    oled.printf("|a|:%.2f g\n", d.totalAccel);
-  } else {
-    oled.println("MPU9250: N/A");
-  }
-  flush();
+static void drawStatus(const SensorReading& r) {
+    oled.clearDisplay();
+    oled.setTextColor(SSD1306_WHITE);
+    drawHeader("Status");
+
+    const char* headline;
+    const char* subtitle;
+
+    switch (r.activity) {
+        case ACTIVE:
+            headline = "Too much movement";
+            subtitle = "Please rest";
+            break;
+        case MOVING:
+            headline = "Movement detected";
+            subtitle = "Hold still to read";
+            break;
+        default:
+            headline = "All steady";
+            subtitle = "Readings are reliable";
+            break;
+    }
+
+    centerText(headline, 15, 1);
+    centerText(subtitle, 27, 1);
+
+    oled.drawFastHLine(0, 52, OLED_WIDTH, SSD1306_WHITE);
+    centerText(r.gps.fix ? "Location ready" : "Finding location...", 55, 1);
 }
 
 // ─────────────────────────────────────────────────────────────
-//  PUBLIC: displayShowAlert  (override current page briefly)
+//  WARNING overlay banner
+//  Drawn over the bottom of any normal page when alert=WARNING.
 // ─────────────────────────────────────────────────────────────
-void displayShowAlert(const char *msg) {
-  if (!oledOk) return;
-  cls();
-  oled.setTextSize(1);
-  oled.setCursor(0, 0);  oled.println("!! VOC ALERT !!");
-  oled.drawLine(0, 9, SCREEN_WIDTH, 9, SSD1306_WHITE);
-  oled.setCursor(0, 13); oled.println(msg);
-  flush();
-  delay(2000);   // hold alert screen for 2 s before resuming rotation
+static void drawWarningBanner(const AlertState& a) {
+    oled.fillRect(0, 53, OLED_WIDTH, 11, SSD1306_WHITE);
+    oled.setTextColor(SSD1306_BLACK);
+    // Truncate reason to 20 chars so it fits on one line
+    char buf[22];
+    snprintf(buf, sizeof(buf), "! %.19s", a.reason);
+    centerText(buf, 55, 1);
+    oled.setTextColor(SSD1306_WHITE);
 }
 
 // ─────────────────────────────────────────────────────────────
-//  PUBLIC: displayUpdate  (call every loop tick)
+//  CRITICAL full-screen alert
+//  Alternates inverted/normal at 2 Hz for visual pulse.
 // ─────────────────────────────────────────────────────────────
-void displayUpdate(const SensorData &d, unsigned long nowMs) {
-  if (!oledOk) return;
+static bool critPulse = false;
 
-  // Auto-rotate pages
-  if (nowMs - lastSwitch >= DISPLAY_PAGE_MS) {
-    currentPage = (DisplayPage)((currentPage + 1) % PAGE_COUNT);
-    lastSwitch  = nowMs;
-  }
+static void drawCritical(const SensorReading& r, const AlertState& a) {
+    critPulse = !critPulse;
+    oled.clearDisplay();
+    oled.setTextColor(SSD1306_WHITE);
 
-  switch (currentPage) {
-    case PAGE_VITALS: showVitalsPage(d);  break;
-    case PAGE_TEMP:   showTempPage(d);    break;
-    case PAGE_MOTION: showMotionPage(d);  break;
-    case PAGE_STATUS: displayShowStatus(); break;
-    default: break;
-  }
+    // Flashing border
+    if (critPulse) {
+        oled.drawRect(0, 0, OLED_WIDTH, OLED_HEIGHT, SSD1306_WHITE);
+    }
+
+    // Header: inverted when pulsing
+    if (critPulse) {
+        oled.fillRect(0, 0, OLED_WIDTH, 11, SSD1306_WHITE);
+        oled.setTextColor(SSD1306_BLACK);
+        centerText("!! ALERT !!", 2, 1);
+        oled.setTextColor(SSD1306_WHITE);
+    } else {
+        centerText("!! ALERT !!", 2, 1);
+    }
+
+    // Primary reason
+    centerText(a.reason, 14, 1);
+
+    // Key values
+    char buf[28];
+    int y = 26;
+    if (r.hr > 0 && r.spo2 >= 0.0f) {
+        snprintf(buf, sizeof(buf), "HR:%d  SpO2:%.0f%%", r.hr, r.spo2);
+        centerText(buf, y, 1); y += 10;
+    } else if (r.hr > 0) {
+        snprintf(buf, sizeof(buf), "HR: %d bpm", r.hr);
+        centerText(buf, y, 1); y += 10;
+    }
+    if (r.tempValid && r.temp > 0.0f) {
+        snprintf(buf, sizeof(buf), "Temp: %.1f C", r.temp);
+        centerText(buf, y, 1);
+    }
+
+    // Call to action at bottom — flashes
+    oled.drawFastHLine(0, 52, OLED_WIDTH, SSD1306_WHITE);
+    if (critPulse) {
+        oled.fillRect(0, 53, OLED_WIDTH, 11, SSD1306_WHITE);
+        oled.setTextColor(SSD1306_BLACK);
+        centerText(">> SEEK CARE <<", 55, 1);
+        oled.setTextColor(SSD1306_WHITE);
+    } else {
+        centerText(">> SEEK CARE <<", 55, 1);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+//  PUBLIC: displayUpdate — called at 2 Hz from main loop
+//
+//  Alert behaviour:
+//    - When the alert level rises, a 5 s window opens.
+//    - During that window the full alert screen / banner is shown.
+//    - After the window closes the carousel resumes normally,
+//      even if the condition is still active.
+//    - If the level rises again the window resets.
+// ─────────────────────────────────────────────────────────────
+void displayUpdate(const SensorReading& r, const AlertState& a, bool /*bleConn*/) {
+    static AlertLevel lastLevel    = NONE;
+    static uint32_t   alertShownAt = 0;
+
+    // Reset the display window whenever the level escalates
+    if (a.level > NONE && a.level != lastLevel) {
+        alertShownAt = millis();
+    }
+    lastLevel = a.level;
+
+    bool inAlertWindow = (a.level > NONE) &&
+                         (millis() - alertShownAt < ALERT_DISPLAY_MS);
+
+    if (inAlertWindow && a.level == CRITICAL) {
+        drawCritical(r, a);
+        oled.display();
+        return;
+    }
+
+    // Normal carousel — always runs once the alert window closes
+    uint8_t page = (millis() / 4000UL) % 3;
+    switch (page) {
+        case 0: drawPulseOxygen(r, a); break;
+        case 1: drawBodyTemp(r, a);    break;
+        default: drawStatus(r);        break;
+    }
+
+    // Warning banner overlays the active page for its window only
+    if (inAlertWindow && a.level == WARNING) {
+        drawWarningBanner(a);
+    }
+
+    oled.display();
 }
